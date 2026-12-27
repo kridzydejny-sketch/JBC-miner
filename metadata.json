@@ -1,0 +1,6 @@
+{
+  "name": "JBC Miner",
+  "description": "Integrated Gold Mining Management System for JBC Miner — Tunguli, Handeni District, Tanga Region, Tanzania. Full operations, capital, expense, task, gold production, digital signature, and PDF weekly reporting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
