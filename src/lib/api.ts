@@ -1,5 +1,69 @@
+import { Capacitor } from '@capacitor/core';
+import { Directory, Filesystem } from '@capacitor/filesystem';
+import { Share } from '@capacitor/share';
 import { auth } from './firebase.ts';
 import type { TimeFormat, UserRole } from './shared.ts';
+
+// Hosted HTTPS backend used by the native Android APK (no database credentials ever enter the APK).
+const DEFAULT_NATIVE_API_BASE = 'https://ais-pre-doiuyjd76isgbxycpzbdxd-601863345609.europe-west2.run.app';
+
+export function resolveApiUrl(url: string): string {
+  if (/^https?:\/\//i.test(url)) return url;
+  if (!Capacitor.isNativePlatform()) return url;
+  const configured = (import.meta.env.VITE_API_BASE_URL as string | undefined) || DEFAULT_NATIVE_API_BASE;
+  const base = configured.trim().replace(/\/+$/, '');
+  const path = url.startsWith('/') ? url : `/${url}`;
+  return `${base}${path}`;
+}
+
+function blobToBase64(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const result = String(reader.result || '');
+      const idx = result.indexOf(',');
+      resolve(idx >= 0 ? result.slice(idx + 1) : result);
+    };
+    reader.onerror = () => reject(new Error('Failed to encode file for Android sharing.'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function saveAndShareBlob(blob: Blob, fileName: string, dialogTitle?: string): Promise<void> {
+  const safeName = fileName.replace(/[/\\?%*:|"<>]/g, '_').trim() || 'jbc-miner-file';
+  if (Capacitor.isNativePlatform()) {
+    const base64Data = await blobToBase64(blob);
+    const written = await Filesystem.writeFile({
+      path: safeName,
+      data: base64Data,
+      directory: Directory.Cache,
+      recursive: true,
+    });
+    try {
+      await Share.share({
+        title: safeName,
+        url: written.uri,
+        dialogTitle: dialogTitle || `Save or share ${safeName}`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (!/cancel/i.test(msg)) {
+        throw err;
+      }
+    }
+    return;
+  }
+
+  const objectUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objectUrl;
+  a.download = safeName;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objectUrl), 30000);
+}
 
 // Custom email/password session token kept strictly in JS memory (never localStorage/sessionStorage).
 let inMemorySessionToken: string | null = null;
@@ -87,20 +151,26 @@ export async function apiFetch<T = unknown>(
 ): Promise<T> {
   const { requireAuth = true, overrideToken, ...init } = options;
   const headers = new Headers(init.headers);
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'JBCMiner');
+  }
   if (overrideToken) {
     headers.set('Authorization', `Bearer ${overrideToken}`);
   } else if (requireAuth) {
     const token = await getBearerToken();
-    if (!token) {
-      throw new ApiError('Please sign in to continue.', 401);
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
     }
-    headers.set('Authorization', `Bearer ${token}`);
   }
   if (typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(url, { ...init, headers });
+  const res = await fetch(resolveApiUrl(url), {
+    ...init,
+    headers,
+    credentials: Capacitor.isNativePlatform() ? 'include' : 'same-origin',
+  });
   const contentType = res.headers.get('content-type') || '';
   const data = contentType.includes('application/json') ? await res.json() : await res.text();
 
@@ -116,18 +186,27 @@ export async function apiFetch<T = unknown>(
 
 export async function openProtectedFile(url: string, fileName: string) {
   const token = await getBearerToken();
-  if (!token) throw new ApiError('Please sign in to view this file.', 401);
-  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  const headers: Record<string, string> = { 'X-Requested-With': 'JBCMiner' };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+  const res = await fetch(resolveApiUrl(url), {
+    headers,
+    credentials: Capacitor.isNativePlatform() ? 'include' : 'same-origin',
+  });
   if (!res.ok) {
-    throw new ApiError('Unable to load attachment.', res.status);
+    let msg = 'Unable to load attachment.';
+    try {
+      const ct = res.headers.get('content-type') || '';
+      if (ct.includes('application/json')) {
+        const body = (await res.json()) as { error?: string };
+        if (body.error) msg = body.error;
+      }
+    } catch {
+      // keep default
+    }
+    throw new ApiError(msg, res.status);
   }
   const blob = await res.blob();
-  const objectUrl = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = objectUrl;
-  a.download = fileName;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(objectUrl), 15000);
+  await saveAndShareBlob(blob, fileName, `Save or share ${fileName}`);
 }

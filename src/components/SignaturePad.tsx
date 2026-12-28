@@ -10,6 +10,7 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
   const [mode, setMode] = useState<'draw' | 'upload'>('draw');
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const drawingRef = useRef(false);
+  const hasDrawnRef = useRef(false);
   const [hasDrawn, setHasDrawn] = useState(false);
   const [uploadPreview, setUploadPreview] = useState<string | null>(null);
   const [uploadError, setUploadError] = useState<string | null>(null);
@@ -30,8 +31,8 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
   const getPoint = (e: PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current!;
     const rect = canvas.getBoundingClientRect();
-    const scaleX = canvas.width / rect.width;
-    const scaleY = canvas.height / rect.height;
+    const scaleX = canvas.width / Math.max(rect.width, 1);
+    const scaleY = canvas.height / Math.max(rect.height, 1);
     return {
       x: (e.clientX - rect.left) * scaleX,
       y: (e.clientY - rect.top) * scaleY,
@@ -41,30 +42,41 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
   const handlePointerDown = (e: PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    canvas.setPointerCapture(e.pointerId);
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    try {
+      canvas.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore if pointer capture is unavailable on this browser
+    }
     const pt = getPoint(e);
     ctx.beginPath();
     ctx.moveTo(pt.x, pt.y);
+    ctx.lineTo(pt.x + 0.1, pt.y + 0.1);
+    ctx.stroke();
     drawingRef.current = true;
+    hasDrawnRef.current = true;
+    setHasDrawn(true);
   };
 
   const handlePointerMove = (e: PointerEvent<HTMLCanvasElement>) => {
     if (!drawingRef.current) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ctx = canvas.getContext('2d')!;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
     const pt = getPoint(e);
     ctx.lineTo(pt.x, pt.y);
     ctx.stroke();
-    setHasDrawn(true);
+    hasDrawnRef.current = true;
+    if (!hasDrawn) setHasDrawn(true);
   };
 
   const handlePointerUp = () => {
     if (!drawingRef.current) return;
     drawingRef.current = false;
     const canvas = canvasRef.current;
-    if (!canvas || !hasDrawn) return;
+    if (!canvas || !hasDrawnRef.current) return;
     const dataUrl = canvas.toDataURL('image/png');
     onChange({ dataUrl, method: 'drawn' });
   };
@@ -72,10 +84,14 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
   const handleClear = () => {
     const canvas = canvasRef.current;
     if (canvas) {
-      const ctx = canvas.getContext('2d')!;
-      ctx.fillStyle = '#FFFFFF';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+      }
     }
+    drawingRef.current = false;
+    hasDrawnRef.current = false;
     setHasDrawn(false);
     setUploadPreview(null);
     setUploadError(null);
@@ -85,6 +101,7 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
   const handleFileChange = (e: ChangeEvent<HTMLInputElement>) => {
     setUploadError(null);
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/jpg'].includes(file.type)) {
       setUploadError('Please upload a PNG or JPG image.');
@@ -99,6 +116,9 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
       const url = String(reader.result || '');
       setUploadPreview(url);
       onChange({ dataUrl: url, method: 'uploaded' });
+    };
+    reader.onerror = () => {
+      setUploadError('Unable to read signature image. Please try another file.');
     };
     reader.readAsDataURL(file);
   };
@@ -161,6 +181,7 @@ export function SignaturePad({ onChange, existingUrl }: SignaturePadProps) {
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerLeave={handlePointerUp}
+            onPointerCancel={handlePointerUp}
             className="w-full h-[160px] touch-none cursor-crosshair block bg-white"
           />
           <div className="px-3 py-1.5 border-t border-[#ECEFED] bg-[#F9FAF9] flex items-center justify-between text-xs text-[#54665E]">

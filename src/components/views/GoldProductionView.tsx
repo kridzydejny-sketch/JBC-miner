@@ -16,6 +16,7 @@ import {
   type MiningTaskType,
   type TaskStatus,
 } from '../../lib/shared.ts';
+import goldAssayImg from '../../assets/images/jbc_gold_assay_1798364666597.jpg';
 import {
   BTN_PRIMARY,
   EmptyState,
@@ -234,39 +235,72 @@ export function GoldProductionView({
 
   const handleDoc = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/jpg', 'application/pdf'].includes(file.type)) {
       setError('Supporting documents must be PNG, JPG, or PDF.');
       return;
     }
+    if (file.size > 4.8 * 1024 * 1024) {
+      setError('Supporting document must be smaller than 4.8 MB.');
+      return;
+    }
     const reader = new FileReader();
     reader.onload = () => setDoc({ fileName: file.name, dataUrl: String(reader.result || '') });
+    reader.onerror = () => setError('Unable to read supporting document.');
     reader.readAsDataURL(file);
   };
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setError(null);
     setNotice(null);
+    const oreMinedVal = Number(oreMined || 0);
+    const oreProcVal = Number(oreProc || 0);
+    const recoveredVal = Number(recovered || 0);
+    const grossDoreVal = Number(grossDore || 0);
+    const finenessVal = Number(fineness || 0);
+    const targetVal = Number(targetGold || 0);
+
+    if (
+      oreMinedVal <= 0 &&
+      oreProcVal <= 0 &&
+      recoveredVal <= 0 &&
+      grossDoreVal <= 0
+    ) {
+      setError('Enter at least one production value (ore mined, ore processed, recovered gold, or gross doré weight).');
+      return;
+    }
+    if (finenessVal < 0 || finenessVal > 1000) {
+      setError('Fineness must be between 0 and 1000 parts per thousand (‰).');
+      return;
+    }
+    if (eventDate && eventDate < todayISOTZ() && !backdateReason.trim()) {
+      setError('Provide a reason for backdated production records.');
+      return;
+    }
+
+    setSaving(true);
     try {
-      await apiFetch('/api/gold-production', {
+      const res = await apiFetch<{
+        updatedTask?: { id: number; progressPercent: number; status: string } | null;
+      }>('/api/gold-production', {
         method: 'POST',
         body: JSON.stringify({
-          oreMinedValue: Number(oreMined || 0),
+          oreMinedValue: oreMinedVal,
           oreMinedUnit,
-          oreProcessedValue: Number(oreProc || 0),
+          oreProcessedValue: oreProcVal,
           oreProcessedUnit: oreProcUnit,
           estimatedGradeGt: estGrade ? Number(estGrade) : null,
           labAssayGradeGt: labGrade ? Number(labGrade) : null,
-          recoveredGoldGrams: Number(recovered || 0),
-          grossDoreWeightGrams: Number(grossDore || 0),
-          finenessPpt: Number(fineness || 0),
-          targetGoldGrams: Number(targetGold || 0),
+          recoveredGoldGrams: recoveredVal,
+          grossDoreWeightGrams: grossDoreVal,
+          finenessPpt: finenessVal,
+          targetGoldGrams: targetVal,
           taskId: taskId ? Number(taskId) : null,
-          operationalNotes: notes,
+          operationalNotes: notes.trim(),
           eventDate: eventDate || undefined,
-          backdateReason: backdateReason || undefined,
+          backdateReason: backdateReason.trim() || undefined,
           document: doc ?? undefined,
         }),
       });
@@ -278,11 +312,16 @@ export function GoldProductionView({
       setGrossDore('');
       setFineness('');
       setTargetGold('');
+      setTaskId('');
       setNotes('');
       setEventDate('');
       setBackdateReason('');
       setDoc(null);
-      setNotice('Gold production record saved with automatic fine gold calculation.');
+      setNotice(
+        res.updatedTask
+          ? `Gold production saved and linked Task #${res.updatedTask.id} automatically updated to ${formatNumber(res.updatedTask.progressPercent, 1)}%.`
+          : 'Gold production record saved with automatic fine gold calculation.',
+      );
       await load();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save record.');
@@ -300,15 +339,22 @@ export function GoldProductionView({
       setError('Select VIROBA or VINDOO before entering quantity for KUSHUSHA MAWE.');
       return;
     }
+    const parsedQty = Number(actQty);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      setError('Enter a completed quantity greater than 0.');
+      return;
+    }
     setSavingActivity(true);
     try {
-      await apiFetch('/api/mining-activities', {
+      const res = await apiFetch<{
+        updatedTask?: { id: number; progressPercent: number; status: string } | null;
+      }>('/api/mining-activities', {
         method: 'POST',
         body: JSON.stringify({
           taskType: actTaskType,
-          quantity: Number(actQty),
+          quantity: parsedQty,
           measurementUnit: chosenUnit,
-          description: actDesc,
+          description: actDesc.trim(),
           taskId: actTaskId ? Number(actTaskId) : null,
         }),
       });
@@ -318,7 +364,9 @@ export function GoldProductionView({
       if (actSpec.requiresUnitChoice) setActUnit('');
       setActiveActivityTab(actTaskType);
       setNotice(
-        `Recorded ${actQty} ${formatMiningUnitLabel(chosenUnit)} for ${actTaskType} with automatic timestamp.`,
+        res.updatedTask
+          ? `Recorded ${parsedQty} ${formatMiningUnitLabel(chosenUnit)} for ${actTaskType}. Linked Task #${res.updatedTask.id} automatically updated to ${formatNumber(res.updatedTask.progressPercent, 1)}%.`
+          : `Recorded ${parsedQty} ${formatMiningUnitLabel(chosenUnit)} for ${actTaskType} with automatic timestamp.`,
       );
       await load();
     } catch (err) {
@@ -368,7 +416,7 @@ export function GoldProductionView({
         </div>
         <div className="lg:col-span-4 rounded-xl overflow-hidden border border-[#E2E7E3] relative min-h-[160px] bg-[#08231B]">
           <img
-            src="/src/assets/images/jbc_gold_assay_1798364666597.jpg"
+            src={goldAssayImg}
             alt="Natural alluvial gold nuggets and quartz ore beside brass assay weight"
             referrerPolicy="no-referrer"
             className="w-full h-full object-cover"

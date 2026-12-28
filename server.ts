@@ -2,7 +2,7 @@ import 'dotenv/config';
 import express, { type Request, type Response, type NextFunction } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, desc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import { db } from './src/db/index.ts';
 import {
@@ -37,6 +37,9 @@ import {
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import {
+  buildClearSessionCookieHeader,
+  buildSessionCookieHeader,
+  checkRateLimit,
   createSessionToken,
   generateInviteCode,
   hashInviteCode,
@@ -65,6 +68,7 @@ import {
   calculateTaskProgress,
   formatTZS,
   getMiningTaskSpec,
+  getUtcBoundsForTZDateRange,
   MINING_TASK_TYPES,
   resolveTaskStatus,
   SYSTEM_TASK_COST_CATEGORY,
@@ -79,10 +83,42 @@ const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '12mb' }));
 
-// Security headers for API responses
-app.use((_req: Request, res: Response, next: NextFunction) => {
+// Security headers & strict CORS allowlist (enables native Capacitor Android clients without wildcard CORS)
+const ALLOWED_ORIGINS = new Set<string>([
+  'https://localhost',
+  'capacitor://localhost',
+  'http://localhost',
+]);
+if (process.env['APP_URL']) {
+  try {
+    ALLOWED_ORIGINS.add(new URL(process.env['APP_URL']).origin.toLowerCase());
+  } catch {
+    // ignore malformed APP_URL
+  }
+}
+if (process.env['ALLOWED_CORS_ORIGINS']) {
+  for (const raw of process.env['ALLOWED_CORS_ORIGINS'].split(',')) {
+    const trimmed = raw.trim().replace(/\/+$/, '').toLowerCase();
+    if (trimmed) ALLOWED_ORIGINS.add(trimmed);
+  }
+}
+
+app.use((req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+
+  const origin = req.headers.origin;
+  if (typeof origin === 'string' && ALLOWED_ORIGINS.has(origin.toLowerCase())) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Vary', 'Origin');
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Requested-With');
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
   next();
 });
 
@@ -182,8 +218,15 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
     return;
   }
 
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  const emailKey = parsed.data.email.trim().toLowerCase();
+  if (!checkRateLimit(`login:${ip}:${emailKey}`, 20, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many login attempts. Please wait a few minutes and try again.' });
+    return;
+  }
+
   try {
-    const email = parsed.data.email.trim().toLowerCase();
+    const email = emailKey;
     const rows = await db.select().from(users).where(eq(users.email, email)).limit(1);
     if (rows.length === 0) {
       res.status(401).json({ error: 'Invalid email or password.' });
@@ -232,6 +275,7 @@ app.post('/api/auth/login', async (req: Request, res: Response) => {
       entityId: user.id,
       summary: `${user.email} signed in to the ${storedRole === 'admin' ? 'Admin' : 'Business Manager'} portal.`,
     });
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, req.secure));
     res.json({ token, user: authUser });
   } catch (err) {
     sendServerError(res, err, 'Login failed. Please try again.');
@@ -250,6 +294,12 @@ app.post('/api/auth/register-admin', async (req: Request, res: Response) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid registration details.' });
+    return;
+  }
+
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(`reg-admin:${ip}`, 10, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many registration attempts. Please try again shortly.' });
     return;
   }
 
@@ -299,6 +349,7 @@ app.post('/api/auth/register-admin', async (req: Request, res: Response) => {
       entityId: created.id,
       summary: `New Admin account registered for ${parsed.data.fullName} (${email}).`,
     });
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, req.secure));
     res.status(201).json({ token, user: authUser });
   } catch (err) {
     if (isUniqueViolation(err)) {
@@ -334,6 +385,12 @@ app.post('/api/auth/register-manager', async (req: Request, res: Response) => {
       return;
     }
     validatedSig = sigCheck;
+  }
+
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(`reg-mgr:${ip}`, 10, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many registration attempts. Please try again shortly.' });
+    return;
   }
 
   try {
@@ -399,6 +456,7 @@ app.post('/api/auth/register-manager', async (req: Request, res: Response) => {
 
     const token = createSessionToken({ userId: created.id, email: created.email, role: 'manager' });
     const authUser = await loadAuthenticatedUser(created.id);
+    res.setHeader('Set-Cookie', buildSessionCookieHeader(token, req.secure));
     res.status(201).json({ token, user: authUser });
   } catch (err) {
     if (isUniqueViolation(err)) {
@@ -424,6 +482,12 @@ app.post('/api/auth/request-password-reset', async (req: Request, res: Response)
 
   const neutralMessage =
     'If an active account matches that email, a password reset request has been logged. Obtain a one-time reset code from an Administrator in Account Settings and enter it below.';
+
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(`reset-req:${ip}`, 10, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many reset requests. Please wait a few minutes and try again.' });
+    return;
+  }
 
   try {
     const email = parsed.data.email.trim().toLowerCase();
@@ -466,6 +530,12 @@ app.post('/api/auth/reset-password', async (req: Request, res: Response) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reset details.' });
+    return;
+  }
+
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
+  if (!checkRateLimit(`reset:${ip}`, 15, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Too many password reset attempts. Please wait a few minutes and try again.' });
     return;
   }
 
@@ -662,6 +732,11 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res: Response) => 
   } catch (err) {
     sendServerError(res, err, 'Failed to load profile.');
   }
+});
+
+app.post('/api/auth/logout', (req: Request, res: Response) => {
+  res.setHeader('Set-Cookie', buildClearSessionCookieHeader(req.secure));
+  res.json({ ok: true });
 });
 
 // =========================================================================
@@ -946,6 +1021,196 @@ app.post('/api/admin/users/:id/reset-password', requireAuth, requireAdmin, async
   }
 });
 
+// Admin-only: Preview exact operational record counts before resetting system data
+const RESET_CONFIRMATION_PHRASE = 'RESET JBC MINER';
+
+app.get('/api/admin/system-reset/preview', requireAuth, requireAdmin, async (_req: AuthRequest, res: Response) => {
+  try {
+    const [
+      tasksCnt,
+      assignmentsCnt,
+      progressCnt,
+      goldCnt,
+      miningActivityCnt,
+      expensesCnt,
+      receiptsCnt,
+      capitalCnt,
+      reportsCnt,
+      reportVersionsCnt,
+      commentsCnt,
+      approvalsCnt,
+      requestsCnt,
+      lockEventsCnt,
+      notificationsCnt,
+      auditLogsCnt,
+      usersCnt,
+      profilesCnt,
+      signaturesCnt,
+      categoriesCnt,
+    ] = await Promise.all([
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(tasks),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(taskAssignments),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(taskProgressUpdates),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(goldProduction),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(miningActivityRecords),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(expenseRecords),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(expenseReceipts),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(capitalContributions),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(weeklyReports),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(reportVersions),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(adminComments),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(reportApprovals),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(reportRequests),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(operationalLockEvents),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(notifications),
+      db
+        .select({ c: sql<number>`COUNT(*)::int` })
+        .from(auditLogs)
+        .where(sql`${auditLogs.action} <> 'system_data_reset'`),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(users),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(userProfiles),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(managerSignatures),
+      db.select({ c: sql<number>`COUNT(*)::int` }).from(expenseCategories),
+    ]);
+
+    const toDelete = {
+      tasks: Number(tasksCnt[0]?.c ?? 0),
+      taskAssignments: Number(assignmentsCnt[0]?.c ?? 0),
+      taskProgressUpdates: Number(progressCnt[0]?.c ?? 0),
+      goldProduction: Number(goldCnt[0]?.c ?? 0),
+      miningActivityRecords: Number(miningActivityCnt[0]?.c ?? 0),
+      expenseRecords: Number(expensesCnt[0]?.c ?? 0),
+      expenseReceipts: Number(receiptsCnt[0]?.c ?? 0),
+      capitalContributions: Number(capitalCnt[0]?.c ?? 0),
+      weeklyReports: Number(reportsCnt[0]?.c ?? 0),
+      reportVersions: Number(reportVersionsCnt[0]?.c ?? 0),
+      adminComments: Number(commentsCnt[0]?.c ?? 0),
+      reportApprovals: Number(approvalsCnt[0]?.c ?? 0),
+      reportRequests: Number(requestsCnt[0]?.c ?? 0),
+      operationalLockEvents: Number(lockEventsCnt[0]?.c ?? 0),
+      notifications: Number(notificationsCnt[0]?.c ?? 0),
+      operationalAuditLogs: Number(auditLogsCnt[0]?.c ?? 0),
+    };
+
+    const totalToDelete = Object.values(toDelete).reduce((sum, n) => sum + n, 0);
+
+    const preserved = {
+      users: Number(usersCnt[0]?.c ?? 0),
+      userProfiles: Number(profilesCnt[0]?.c ?? 0),
+      managerSignatures: Number(signaturesCnt[0]?.c ?? 0),
+      expenseCategories: Number(categoriesCnt[0]?.c ?? 0),
+    };
+
+    res.json({ toDelete, totalToDelete, preserved, requiredPhrase: RESET_CONFIRMATION_PHRASE });
+  } catch (err) {
+    sendServerError(res, err, 'Unable to load system reset preview.');
+  }
+});
+
+// Admin-only: Safely reset all operational data in a single atomic transaction
+app.post('/api/admin/system-reset', requireAuth, requireAdmin, async (req: AuthRequest, res: Response) => {
+  const schema = z.object({
+    confirmation: z.string(),
+    acknowledged: z.boolean().optional(),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: `Type "${RESET_CONFIRMATION_PHRASE}" exactly to confirm reset.` });
+    return;
+  }
+
+  if (parsed.data.confirmation !== RESET_CONFIRMATION_PHRASE) {
+    res.status(400).json({ error: `Confirmation phrase must match "${RESET_CONFIRMATION_PHRASE}" exactly.` });
+    return;
+  }
+
+  if (parsed.data.acknowledged === false) {
+    res.status(400).json({ error: 'Confirm that you understand this action permanently clears operational records.' });
+    return;
+  }
+
+  try {
+    const actor = req.authUser!;
+    const resetAt = new Date();
+
+    const deletedCounts = await db.transaction(async (tx) => {
+      // Delete operational records strictly in child-to-parent foreign key order
+      const delLockEvents = await tx.delete(operationalLockEvents).returning({ id: operationalLockEvents.id });
+      const delReportRequests = await tx.delete(reportRequests).returning({ id: reportRequests.id });
+      const delReportApprovals = await tx.delete(reportApprovals).returning({ id: reportApprovals.id });
+      const delAdminComments = await tx.delete(adminComments).returning({ id: adminComments.id });
+      const delReportVersions = await tx.delete(reportVersions).returning({ id: reportVersions.id });
+      const delWeeklyReports = await tx.delete(weeklyReports).returning({ id: weeklyReports.id });
+      const delExpenseReceipts = await tx.delete(expenseReceipts).returning({ id: expenseReceipts.id });
+      const delExpenseRecords = await tx.delete(expenseRecords).returning({ id: expenseRecords.id });
+      const delMiningActivity = await tx.delete(miningActivityRecords).returning({ id: miningActivityRecords.id });
+      const delGoldProduction = await tx.delete(goldProduction).returning({ id: goldProduction.id });
+      const delTaskProgress = await tx.delete(taskProgressUpdates).returning({ id: taskProgressUpdates.id });
+      const delTaskAssignments = await tx.delete(taskAssignments).returning({ id: taskAssignments.id });
+      const delTasks = await tx.delete(tasks).returning({ id: tasks.id });
+      const delCapital = await tx.delete(capitalContributions).returning({ id: capitalContributions.id });
+      const delNotifications = await tx.delete(notifications).returning({ id: notifications.id });
+      // Clear operational audit logs while keeping any prior immutable system_data_reset entries
+      const delOperationalAuditLogs = await tx
+        .delete(auditLogs)
+        .where(sql`${auditLogs.action} <> 'system_data_reset'`)
+        .returning({ id: auditLogs.id });
+
+      const counts = {
+        operationalLockEvents: delLockEvents.length,
+        reportRequests: delReportRequests.length,
+        reportApprovals: delReportApprovals.length,
+        adminComments: delAdminComments.length,
+        reportVersions: delReportVersions.length,
+        weeklyReports: delWeeklyReports.length,
+        expenseReceipts: delExpenseReceipts.length,
+        expenseRecords: delExpenseRecords.length,
+        miningActivityRecords: delMiningActivity.length,
+        goldProduction: delGoldProduction.length,
+        taskProgressUpdates: delTaskProgress.length,
+        taskAssignments: delTaskAssignments.length,
+        tasks: delTasks.length,
+        capitalContributions: delCapital.length,
+        notifications: delNotifications.length,
+        operationalAuditLogs: delOperationalAuditLogs.length,
+      };
+
+      const totalDeleted = Object.values(counts).reduce((sum, n) => sum + n, 0);
+
+      // Record the reset event atomically inside the same transaction
+      await tx.insert(auditLogs).values({
+        actorUserId: actor.id,
+        actorEmail: actor.email,
+        actorRole: actor.role,
+        action: 'system_data_reset',
+        entityType: 'system',
+        entityId: 'operational_data',
+        summary: `Admin ${actor.fullName || actor.email} reset all operational data (${totalDeleted} records removed). User accounts, authentication, roles, signatures, and system configuration were preserved.`,
+        metadata: {
+          deletedCounts: counts,
+          totalDeleted,
+          preserved: ['users', 'user_profiles', 'manager_signatures', 'expense_categories'],
+        },
+        isBackdated: false,
+      });
+
+      return counts;
+    });
+
+    await ensureDefaultExpenseCategories();
+
+    const totalDeleted = Object.values(deletedCounts).reduce((sum, n) => sum + n, 0);
+    res.json({
+      ok: true,
+      deletedCounts,
+      totalDeleted,
+      resetAt: resetAt.toISOString(),
+    });
+  } catch (err) {
+    sendServerError(res, err, 'System data reset failed and was rolled back. No operational data was deleted.');
+  }
+});
+
 // =========================================================================
 // 4. DASHBOARD & FINANCE SUMMARY
 // =========================================================================
@@ -981,10 +1246,21 @@ app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res: Response) =
           : 0,
     };
 
-    const prodRows = await db
+    const allProdRows = await db
       .select()
       .from(goldProduction)
       .orderBy(desc(goldProduction.productionTimestamp));
+    const dashBounds =
+      startDate && endDate ? getUtcBoundsForTZDateRange(startDate, endDate) : null;
+    const prodRows = dashBounds
+      ? allProdRows.filter((r) => {
+          const dt =
+            r.eventDate && /^\d{4}-\d{2}-\d{2}$/.test(r.eventDate)
+              ? new Date(`${r.eventDate}T12:00:00+03:00`)
+              : r.productionTimestamp;
+          return dt >= dashBounds.startUtc && dt <= dashBounds.endUtc;
+        })
+      : allProdRows;
     const goldSummary = {
       entriesCount: prodRows.length,
       totalOreMinedKg: Number(
@@ -2367,7 +2643,12 @@ app.post('/api/expenses', requireAuth, requireManager, requireManagerUnlocked, a
       });
     }
 
-    res.status(201).json({ expense: { ...created, amountTzs: Number(created.amountTzs) } });
+    const postFin = await getFinancialSummary();
+    res.status(201).json({
+      expense: { ...created, amountTzs: Number(created.amountTzs) },
+      negativeCashWarning: postFin.cashBalance < 0,
+      cashBalance: postFin.cashBalance,
+    });
   } catch (err) {
     sendServerError(res, err, 'Unable to record expense.');
   }
@@ -2650,48 +2931,131 @@ app.post('/api/gold-production', requireAuth, requireManager, requireManagerUnlo
 
   try {
     const u = req.authUser!;
+    const nowUtc = new Date();
     const fineGoldGrams = calculateFineGoldGrams(
       parsed.data.grossDoreWeightGrams,
       parsed.data.finenessPpt,
     );
     const actualForTarget = fineGoldGrams > 0 ? fineGoldGrams : parsed.data.recoveredGoldGrams;
+
+    let linkedTaskRow: typeof tasks.$inferSelect | null = null;
+    if (parsed.data.taskId) {
+      const [found] = await db
+        .select()
+        .from(tasks)
+        .where(eq(tasks.id, parsed.data.taskId))
+        .limit(1);
+      if (!found) {
+        res.status(404).json({ error: 'Selected linked task not found.' });
+        return;
+      }
+      linkedTaskRow = found;
+    }
+
+    const effectiveTargetGoldGrams =
+      parsed.data.targetGoldGrams > 0
+        ? parsed.data.targetGoldGrams
+        : linkedTaskRow &&
+            linkedTaskRow.targetQuantity !== null &&
+            (linkedTaskRow.measurementUnit ?? '').toUpperCase() === 'GRAMS'
+          ? Number(linkedTaskRow.targetQuantity)
+          : 0;
+
     const targetAchievementPercent = calculateTargetAchievementPercent(
       actualForTarget,
-      parsed.data.targetGoldGrams,
+      effectiveTargetGoldGrams,
     );
-    const [created] = await db
-      .insert(goldProduction)
-      .values({
-        oreMinedValue: String(parsed.data.oreMinedValue),
-        oreMinedUnit: parsed.data.oreMinedUnit,
-        oreProcessedValue: String(parsed.data.oreProcessedValue),
-        oreProcessedUnit: parsed.data.oreProcessedUnit,
-        estimatedGradeGt:
-          parsed.data.estimatedGradeGt !== undefined && parsed.data.estimatedGradeGt !== null
-            ? String(parsed.data.estimatedGradeGt)
-            : null,
-        labAssayGradeGt:
-          parsed.data.labAssayGradeGt !== undefined && parsed.data.labAssayGradeGt !== null
-            ? String(parsed.data.labAssayGradeGt)
-            : null,
-        recoveredGoldGrams: String(parsed.data.recoveredGoldGrams),
-        grossDoreWeightGrams: String(parsed.data.grossDoreWeightGrams),
-        finenessPpt: String(parsed.data.finenessPpt),
-        fineGoldGrams: String(fineGoldGrams),
-        targetGoldGrams: String(parsed.data.targetGoldGrams),
-        targetAchievementPercent: String(targetAchievementPercent),
-        taskId: parsed.data.taskId ?? null,
-        supportingDocName: docChecked?.fileName ?? null,
-        supportingDocMime: docChecked?.mimeType ?? null,
-        supportingDocBase64: docChecked?.base64 ?? null,
-        operationalNotes: parsed.data.operationalNotes ?? '',
-        productionTimestamp: new Date(),
-        recordedBy: u.id,
-        isBackdated,
-        eventDate: isBackdated ? parsed.data.eventDate! : null,
-        backdateReason: isBackdated ? parsed.data.backdateReason!.trim() : null,
-      })
-      .returning();
+
+    const txResult = await db.transaction(async (tx) => {
+      const [createdRow] = await tx
+        .insert(goldProduction)
+        .values({
+          oreMinedValue: String(parsed.data.oreMinedValue),
+          oreMinedUnit: parsed.data.oreMinedUnit,
+          oreProcessedValue: String(parsed.data.oreProcessedValue),
+          oreProcessedUnit: parsed.data.oreProcessedUnit,
+          estimatedGradeGt:
+            parsed.data.estimatedGradeGt !== undefined && parsed.data.estimatedGradeGt !== null
+              ? String(parsed.data.estimatedGradeGt)
+              : null,
+          labAssayGradeGt:
+            parsed.data.labAssayGradeGt !== undefined && parsed.data.labAssayGradeGt !== null
+              ? String(parsed.data.labAssayGradeGt)
+              : null,
+          recoveredGoldGrams: String(parsed.data.recoveredGoldGrams),
+          grossDoreWeightGrams: String(parsed.data.grossDoreWeightGrams),
+          finenessPpt: String(parsed.data.finenessPpt),
+          fineGoldGrams: String(fineGoldGrams),
+          targetGoldGrams: String(effectiveTargetGoldGrams),
+          targetAchievementPercent: String(targetAchievementPercent),
+          taskId: parsed.data.taskId ?? null,
+          supportingDocName: docChecked?.fileName ?? null,
+          supportingDocMime: docChecked?.mimeType ?? null,
+          supportingDocBase64: docChecked?.base64 ?? null,
+          operationalNotes: parsed.data.operationalNotes ?? '',
+          productionTimestamp: nowUtc,
+          recordedBy: u.id,
+          isBackdated,
+          eventDate: isBackdated ? parsed.data.eventDate! : null,
+          backdateReason: isBackdated ? parsed.data.backdateReason!.trim() : null,
+        })
+        .returning();
+
+      let updatedTaskSummary: { id: number; progressPercent: number; actualCompletedQuantity: number; status: string } | null = null;
+      if (
+        linkedTaskRow &&
+        actualForTarget > 0 &&
+        !linkedTaskRow.useMilestoneMode &&
+        ((linkedTaskRow.measurementUnit ?? '').toUpperCase() === 'GRAMS' ||
+          linkedTaskRow.category.toUpperCase() === 'KUKAMATISHA')
+      ) {
+        const prevQty = Number(linkedTaskRow.actualCompletedQuantity || 0);
+        const prevPct = Number(linkedTaskRow.progressPercent || 0);
+        const prevStatus = resolveTaskStatus(prevPct, linkedTaskRow.deadline, nowUtc);
+        const newQty = Number((prevQty + actualForTarget).toFixed(3));
+        const tQty = linkedTaskRow.targetQuantity !== null ? Number(linkedTaskRow.targetQuantity) : null;
+        const newPct = tQty && tQty > 0 ? calculateTaskProgress(newQty, tQty, false) : prevPct;
+        const newStatus = resolveTaskStatus(newPct, linkedTaskRow.deadline, nowUtc);
+
+        await tx
+          .update(tasks)
+          .set({
+            actualCompletedQuantity: String(newQty),
+            progressPercent: String(newPct),
+            status: newStatus,
+            completedAt: newPct >= 100 ? (linkedTaskRow.completedAt ?? nowUtc) : linkedTaskRow.completedAt,
+            lastUpdatedAt: nowUtc,
+          })
+          .where(eq(tasks.id, linkedTaskRow.id));
+
+        await tx.insert(taskProgressUpdates).values({
+          taskId: linkedTaskRow.id,
+          previousQuantity: String(prevQty),
+          newQuantity: String(newQty),
+          previousPercent: String(prevPct),
+          newPercent: String(newPct),
+          previousStatus: prevStatus,
+          newStatus,
+          milestoneNote: `Synced automatically from Gold Production batch #${createdRow.id} (+${actualForTarget.toFixed(3)} g).`,
+          action: 'progress_update',
+          updatedBy: u.id,
+          isBackdated,
+          eventDate: isBackdated ? parsed.data.eventDate! : null,
+          backdateReason: isBackdated ? parsed.data.backdateReason!.trim() : null,
+        });
+
+        updatedTaskSummary = {
+          id: linkedTaskRow.id,
+          progressPercent: newPct,
+          actualCompletedQuantity: newQty,
+          status: newStatus,
+        };
+      }
+
+      return { createdRow, updatedTaskSummary };
+    });
+
+    const created = txResult.createdRow;
 
     await writeAuditLog({
       actorUserId: u.id,
@@ -2700,7 +3064,7 @@ app.post('/api/gold-production', requireAuth, requireManager, requireManagerUnlo
       action: 'gold_production_recorded',
       entityType: 'gold_production',
       entityId: created.id,
-      summary: `Gold production logged: ${parsed.data.grossDoreWeightGrams}g doré (${parsed.data.finenessPpt}‰) → ${fineGoldGrams}g fine gold.`,
+      summary: `Gold production logged: ${parsed.data.grossDoreWeightGrams}g doré (${parsed.data.finenessPpt}‰) → ${fineGoldGrams}g fine gold.${txResult.updatedTaskSummary ? ` Task #${txResult.updatedTaskSummary.id} updated to ${txResult.updatedTaskSummary.progressPercent}%.` : ''}`,
       isBackdated,
       backdateReason: isBackdated ? parsed.data.backdateReason!.trim() : null,
     });
@@ -2724,6 +3088,7 @@ app.post('/api/gold-production', requireAuth, requireManager, requireManagerUnlo
         grossDoreWeightGrams: Number(created.grossDoreWeightGrams),
         finenessPpt: Number(created.finenessPpt),
       },
+      updatedTask: txResult.updatedTaskSummary,
     });
   } catch (err) {
     sendServerError(res, err, 'Unable to record gold production.');
@@ -2796,32 +3161,92 @@ app.post(
     }
 
     try {
+      let linkedTask: typeof tasks.$inferSelect | null = null;
       if (parsed.data.taskId) {
-        const [taskExists] = await db
-          .select({ id: tasks.id })
+        const [taskRow] = await db
+          .select()
           .from(tasks)
           .where(eq(tasks.id, parsed.data.taskId))
           .limit(1);
-        if (!taskExists) {
+        if (!taskRow) {
           res.status(404).json({ error: 'Referenced task not found.' });
           return;
         }
+        const taskUnit = (taskRow.measurementUnit ?? '').trim().toUpperCase();
+        if (taskUnit && !taskRow.useMilestoneMode && taskUnit !== finalUnit) {
+          res.status(400).json({
+            error: `Measurement unit mismatch: Task #${taskRow.id} ("${taskRow.title}") tracks progress in ${taskUnit}, so you must record this activity in ${taskUnit}.`,
+          });
+          return;
+        }
+        linkedTask = taskRow;
       }
 
       const u = req.authUser!;
       const nowUtc = new Date();
-      const [created] = await db
-        .insert(miningActivityRecords)
-        .values({
-          taskType: spec.taskType,
-          quantity: String(parsed.data.quantity),
-          measurementUnit: finalUnit,
-          description: parsed.data.description ?? '',
-          taskId: parsed.data.taskId ?? null,
-          recordedBy: u.id,
-          recordedAt: nowUtc,
-        })
-        .returning();
+      const txResult = await db.transaction(async (tx) => {
+        const [createdRow] = await tx
+          .insert(miningActivityRecords)
+          .values({
+            taskType: spec.taskType,
+            quantity: String(parsed.data.quantity),
+            measurementUnit: finalUnit,
+            description: parsed.data.description ?? '',
+            taskId: parsed.data.taskId ?? null,
+            recordedBy: u.id,
+            recordedAt: nowUtc,
+          })
+          .returning();
+
+        let updatedTaskSummary: { id: number; progressPercent: number; actualCompletedQuantity: number; status: string } | null = null;
+        if (linkedTask && !linkedTask.useMilestoneMode) {
+          const prevQty = Number(linkedTask.actualCompletedQuantity || 0);
+          const prevPct = Number(linkedTask.progressPercent || 0);
+          const prevStatus = resolveTaskStatus(prevPct, linkedTask.deadline, nowUtc);
+          const newQty = Number((prevQty + parsed.data.quantity).toFixed(3));
+          const targetQty = linkedTask.targetQuantity !== null ? Number(linkedTask.targetQuantity) : null;
+          const newPct = targetQty && targetQty > 0 ? calculateTaskProgress(newQty, targetQty, false) : prevPct;
+          const newStatus = resolveTaskStatus(newPct, linkedTask.deadline, nowUtc);
+
+          await tx
+            .update(tasks)
+            .set({
+              actualCompletedQuantity: String(newQty),
+              progressPercent: String(newPct),
+              status: newStatus,
+              completedAt: newPct >= 100 ? (linkedTask.completedAt ?? nowUtc) : linkedTask.completedAt,
+              lastUpdatedAt: nowUtc,
+            })
+            .where(eq(tasks.id, linkedTask.id));
+
+          await tx.insert(taskProgressUpdates).values({
+            taskId: linkedTask.id,
+            previousQuantity: String(prevQty),
+            newQuantity: String(newQty),
+            previousPercent: String(prevPct),
+            newPercent: String(newPct),
+            previousStatus: prevStatus,
+            newStatus,
+            milestoneNote: `Synced automatically from ${spec.taskType} entry #${createdRow.id} (+${parsed.data.quantity} ${finalUnit}).`,
+            action: 'progress_update',
+            updatedBy: u.id,
+            isBackdated: false,
+            eventDate: null,
+            backdateReason: null,
+          });
+
+          updatedTaskSummary = {
+            id: linkedTask.id,
+            progressPercent: newPct,
+            actualCompletedQuantity: newQty,
+            status: newStatus,
+          };
+        }
+
+        return { createdRow, updatedTaskSummary };
+      });
+
+      const created = txResult.createdRow;
 
       await writeAuditLog({
         actorUserId: u.id,
@@ -2830,7 +3255,7 @@ app.post(
         action: 'mining_activity_recorded',
         entityType: 'mining_activity',
         entityId: created.id,
-        summary: `${spec.taskType}: recorded ${parsed.data.quantity} ${finalUnit}${parsed.data.taskId ? ` (Task #${parsed.data.taskId})` : ''}.`,
+        summary: `${spec.taskType}: recorded ${parsed.data.quantity} ${finalUnit}${txResult.updatedTaskSummary ? ` (Task #${txResult.updatedTaskSummary.id} updated to ${txResult.updatedTaskSummary.progressPercent}%)` : parsed.data.taskId ? ` (Task #${parsed.data.taskId})` : ''}.`,
         metadata: {
           taskType: spec.taskType,
           quantity: parsed.data.quantity,
@@ -2847,7 +3272,10 @@ app.post(
         entityId: created.id,
       });
 
-      const summary = await getMiningProductionSummary();
+      const [summary, taskProductionSync] = await Promise.all([
+        getMiningProductionSummary(),
+        getSynchronizedTaskProduction(),
+      ]);
       res.status(201).json({
         record: {
           ...created,
@@ -2858,6 +3286,8 @@ app.post(
         },
         totals: summary.totals,
         counts: summary.counts,
+        taskProductionSync,
+        updatedTask: txResult.updatedTaskSummary,
       });
     } catch (err) {
       sendServerError(res, err, 'Unable to record mining activity.');
@@ -3072,6 +3502,7 @@ app.post('/api/reports', requireAuth, async (req: AuthRequest, res: Response) =>
       .from(weeklyReports)
       .where(
         and(
+          eq(weeklyReports.reportType, parsed.data.reportType),
           eq(weeklyReports.periodStart, parsed.data.periodStart),
           eq(weeklyReports.periodEnd, parsed.data.periodEnd),
         ),
@@ -3442,6 +3873,21 @@ app.post('/api/reports/:id/review', requireAuth, requireAdmin, async (req: AuthR
           .where(eq(reportRequests.reportId, id))
           .orderBy(desc(reportRequests.requestedAt))
           .limit(1);
+
+        // Close any prior submitted_pending_review requests for this report so stale entries never linger
+        await tx
+          .update(reportRequests)
+          .set({
+            status: 'superseded',
+            resolvedAt: nowUtc,
+            updatedAt: nowUtc,
+          })
+          .where(
+            and(
+              eq(reportRequests.reportId, id),
+              eq(reportRequests.status, 'submitted_pending_review'),
+            ),
+          );
 
         const [revReq] = await tx
           .insert(reportRequests)

@@ -58,6 +58,16 @@ export function AccountSettingsView({
     }
   }, [user.role]);
 
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  useEffect(() => {
+    setFullName(user.fullName);
+    setPhone(user.phone);
+    setJobTitle(user.jobTitle);
+    setTimeFormat(user.timeFormat);
+  }, [user.fullName, user.phone, user.jobTitle, user.timeFormat]);
+
   useEffect(() => {
     void loadExtras();
   }, [loadExtras]);
@@ -85,9 +95,17 @@ export function AccountSettingsView({
 
   const handleSavePassword = async (e: FormEvent) => {
     e.preventDefault();
-    setBusy(true);
     setError(null);
     setNotice(null);
+    if (newPassword.length < 8) {
+      setError('New password must be at least 8 characters.');
+      return;
+    }
+    if (newPassword !== confirmNewPassword) {
+      setError('New passwords do not match.');
+      return;
+    }
+    setBusy(true);
     try {
       await apiFetch('/api/account/password', {
         method: 'PUT',
@@ -95,6 +113,7 @@ export function AccountSettingsView({
       });
       setCurrentPassword('');
       setNewPassword('');
+      setConfirmNewPassword('');
       setNotice('Password updated securely.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update password.');
@@ -176,10 +195,29 @@ export function AccountSettingsView({
             </span>
             <button
               type="button"
-              onClick={() => void navigator.clipboard.writeText(issuedCodeInfo.code)}
+              onClick={async () => {
+                try {
+                  if (navigator.clipboard && navigator.clipboard.writeText) {
+                    await navigator.clipboard.writeText(issuedCodeInfo.code);
+                  } else {
+                    const ta = document.createElement('textarea');
+                    ta.value = issuedCodeInfo.code;
+                    ta.style.position = 'fixed';
+                    ta.style.opacity = '0';
+                    document.body.appendChild(ta);
+                    ta.select();
+                    document.execCommand('copy');
+                    ta.remove();
+                  }
+                  setCopiedCode(true);
+                  setTimeout(() => setCopiedCode(false), 2000);
+                } catch {
+                  setError('Unable to copy automatically. Select and copy the code manually.');
+                }
+              }}
               className={`${BTN_SECONDARY} py-1 px-2.5 text-xs`}
             >
-              <Copy className="w-3.5 h-3.5" /> Copy Code
+              <Copy className="w-3.5 h-3.5" /> {copiedCode ? 'Copied!' : 'Copy Code'}
             </button>
           </div>
         </div>
@@ -225,6 +263,10 @@ export function AccountSettingsView({
           <div>
             <label className="block text-xs font-medium text-[#34453E] mb-1">New Password (min 8 characters)</label>
             <input type="password" minLength={8} required value={newPassword} onChange={(e) => setNewPassword(e.target.value)} className={INPUT_CLS} />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-[#34453E] mb-1">Confirm New Password</label>
+            <input type="password" minLength={8} required value={confirmNewPassword} onChange={(e) => setConfirmNewPassword(e.target.value)} className={INPUT_CLS} />
           </div>
           <button type="submit" disabled={busy} className={BTN_SECONDARY}>Update Password</button>
         </form>

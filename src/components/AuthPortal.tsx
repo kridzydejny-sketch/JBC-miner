@@ -12,6 +12,7 @@ import { apiFetch, setSessionToken, type ClientUser } from '../lib/api.ts';
 import { BrandLogoMark, BTN_GOLD, BTN_PRIMARY, BTN_SECONDARY, ErrorBanner, INPUT_CLS, SuccessBanner } from './ui.tsx';
 import { SignaturePad } from './SignaturePad.tsx';
 import { PROJECT_INFO } from '../lib/shared.ts';
+import mineLandscapeImg from '../assets/images/jbc_mine_landscape_1798364665621.jpg';
 
 interface AuthPortalProps {
   hasAdmin?: boolean;
@@ -101,6 +102,16 @@ export function AuthPortal({ onAuthenticated }: AuthPortalProps) {
     if (!selectedRole) return;
     clearFeedback();
 
+    const trimmedName = regName.trim();
+    const trimmedEmail = regEmail.trim().toLowerCase();
+    if (trimmedName.length < 2) {
+      setError('Please enter your full name (at least 2 characters).');
+      return;
+    }
+    if (regPassword.length < 8) {
+      setError('Password must be at least 8 characters.');
+      return;
+    }
     if (regPassword !== regConfirmPassword) {
       setError('Passwords do not match.');
       return;
@@ -118,16 +129,16 @@ export function AuthPortal({ onAuthenticated }: AuthPortalProps) {
       const payload =
         selectedRole === 'admin'
           ? {
-              fullName: regName,
-              email: regEmail,
-              phone: regPhone,
+              fullName: trimmedName,
+              email: trimmedEmail,
+              phone: regPhone.trim(),
               password: regPassword,
               timeFormat: regTimeFormat,
             }
           : {
-              fullName: regName,
-              email: regEmail,
-              phone: regPhone,
+              fullName: trimmedName,
+              email: trimmedEmail,
+              phone: regPhone.trim(),
               password: regPassword,
               timeFormat: regTimeFormat,
               signatureDataUrl: regSignature?.dataUrl,
@@ -212,7 +223,7 @@ export function AuthPortal({ onAuthenticated }: AuthPortalProps) {
       {/* Left visual panel */}
       <div className="relative hidden lg:flex lg:col-span-6 xl:col-span-7 flex-col justify-between p-12 bg-[#08231B] overflow-hidden">
         <img
-          src="/src/assets/images/jbc_mine_landscape_1798364665621.jpg"
+          src={mineLandscapeImg}
           alt="Gold mining and mineral processing site in Tanga Region, Tanzania"
           referrerPolicy="no-referrer"
           className="absolute inset-0 w-full h-full object-cover opacity-55"

@@ -10,7 +10,7 @@ import {
   AreaChart,
   Area,
 } from 'recharts';
-import { AlertTriangle, ArrowRight, FileBarChart2, Lock, RefreshCw, Unlock } from 'lucide-react';
+import { AlertTriangle, ArrowRight, FileBarChart2, Lock, RefreshCw, RotateCcw, ShieldAlert, Unlock } from 'lucide-react';
 import {
   apiFetch,
   type ClientUser,
@@ -106,7 +106,8 @@ interface DashboardData {
 }
 
 function defaultWeekStart(): string {
-  const d = new Date();
+  const [y, m, day] = todayISOTZ().split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1, day));
   d.setUTCDate(d.getUTCDate() - 6);
   return d.toISOString().slice(0, 10);
 }
@@ -141,6 +142,25 @@ export function DashboardView({
   // Admin: Request Revision modal
   const [revTarget, setRevTarget] = useState<ReportRequestItem | null>(null);
   const [revInstructions, setRevInstructions] = useState('');
+
+  // Admin: Reset System Data modal
+  const [resetModalOpen, setResetModalOpen] = useState(false);
+  const [resetPreviewLoading, setResetPreviewLoading] = useState(false);
+  const [resetPreview, setResetPreview] = useState<{
+    toDelete: Record<string, number>;
+    totalToDelete: number;
+    preserved: {
+      users: number;
+      userProfiles: number;
+      managerSignatures: number;
+      expenseCategories: number;
+    };
+    requiredPhrase: string;
+  } | null>(null);
+  const [resetPhrase, setResetPhrase] = useState('');
+  const [resetAcknowledged, setResetAcknowledged] = useState(false);
+  const [resetting, setResetting] = useState(false);
+  const [resetError, setResetError] = useState<string | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -221,6 +241,72 @@ export function DashboardView({
       setError(err instanceof Error ? err.message : 'Unable to request revision.');
     } finally {
       setSubmittingReq(false);
+    }
+  };
+
+  const openResetModal = async () => {
+    setResetModalOpen(true);
+    setResetPhrase('');
+    setResetAcknowledged(false);
+    setResetError(null);
+    setResetPreview(null);
+    setResetPreviewLoading(true);
+    try {
+      const preview = await apiFetch<{
+        toDelete: Record<string, number>;
+        totalToDelete: number;
+        preserved: {
+          users: number;
+          userProfiles: number;
+          managerSignatures: number;
+          expenseCategories: number;
+        };
+        requiredPhrase: string;
+      }>('/api/admin/system-reset/preview');
+      setResetPreview(preview);
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'Unable to load reset preview.');
+    } finally {
+      setResetPreviewLoading(false);
+    }
+  };
+
+  const closeResetModal = () => {
+    if (resetting) return;
+    setResetModalOpen(false);
+    setResetPhrase('');
+    setResetAcknowledged(false);
+    setResetError(null);
+  };
+
+  const handleConfirmReset = async (e: FormEvent) => {
+    e.preventDefault();
+    if (resetPhrase !== 'RESET JBC MINER' || !resetAcknowledged) return;
+    setResetting(true);
+    setResetError(null);
+    try {
+      const result = await apiFetch<{
+        ok: boolean;
+        totalDeleted: number;
+        resetAt: string;
+      }>('/api/admin/system-reset', {
+        method: 'POST',
+        body: JSON.stringify({
+          confirmation: resetPhrase,
+          acknowledged: resetAcknowledged,
+        }),
+      });
+      setResetModalOpen(false);
+      setResetPhrase('');
+      setResetAcknowledged(false);
+      setNotice(
+        `System operational data has been reset (${result.totalDeleted} record${result.totalDeleted === 1 ? '' : 's'} cleared). User accounts, authentication, roles, signatures, and system settings were preserved.`,
+      );
+      await load();
+    } catch (err) {
+      setResetError(err instanceof Error ? err.message : 'System reset failed. All data was kept intact.');
+    } finally {
+      setResetting(false);
     }
   };
 
@@ -760,6 +846,187 @@ export function DashboardView({
           </div>
         </form>
       </Modal>
+
+      {/* Admin Only: Reset System Data Control Panel */}
+      {user.role === 'admin' && (
+        <div className="rounded-xl border border-[#FECDCA] bg-white p-5 sm:p-6">
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="flex items-start gap-3">
+              <div className="w-9 h-9 rounded-lg bg-[#FEF3F2] border border-[#FECDCA] text-[#B42318] flex items-center justify-center shrink-0">
+                <ShieldAlert className="w-4 h-4" />
+              </div>
+              <div className="space-y-1">
+                <h2 className="font-display text-base font-bold text-[#13221C]">
+                  Reset System Data (Admin Only)
+                </h2>
+                <p className="text-xs text-[#54665E] max-w-2xl">
+                  Permanently clear all operational mining records (tasks, assignments, progress history, gold production, expenses, capital contributions, reports, and notifications) to start operations afresh. Admin and Manager accounts, passwords, roles, digital signatures, and system settings remain completely untouched.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => void openResetModal()}
+              className="inline-flex items-center justify-center gap-2 rounded-lg border border-[#B42318] bg-[#B42318] px-4 py-2 text-xs font-semibold text-white hover:bg-[#912018] transition-colors whitespace-nowrap shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              Reset System Data
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Admin Only: Reset System Data Final Confirmation Modal */}
+      {user.role === 'admin' && (
+        <Modal
+          open={resetModalOpen}
+          title="Reset Operational System Data"
+          subtitle="This action runs inside a single database transaction and cannot be undone."
+          onClose={closeResetModal}
+          wide
+        >
+          <form onSubmit={handleConfirmReset} className="space-y-4">
+            {resetError && <ErrorBanner message={resetError} onDismiss={() => setResetError(null)} />}
+
+            <div className="rounded-lg border border-[#FECDCA] bg-[#FEF3F2] px-4 py-3 text-xs text-[#B42318] space-y-1.5">
+              <p className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                Warning: Permanent Operational Data Deletion
+              </p>
+              <p>
+                Executing this reset immediately clears all mining operations data and unlocks any active report lock. Only an audit log entry recording this reset will remain for accountability.
+              </p>
+            </div>
+
+            {resetPreviewLoading ? (
+              <div className="py-6 text-center text-xs text-[#54665E]">
+                Checking current operational record counts…
+              </div>
+            ) : resetPreview ? (
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div className="rounded-lg border border-[#FECDCA] bg-[#FFFBFB] p-3.5 space-y-2">
+                  <p className="text-xs font-semibold text-[#B42318]">
+                    Will Be Deleted ({resetPreview.totalToDelete} records)
+                  </p>
+                  <ul className="text-xs text-[#34453E] space-y-1 font-mono">
+                    <li className="flex justify-between">
+                      <span>Tasks &amp; assignments</span>
+                      <span>{resetPreview.toDelete.tasks + resetPreview.toDelete.taskAssignments}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Progress updates</span>
+                      <span>{resetPreview.toDelete.taskProgressUpdates}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Gold &amp; mining logs</span>
+                      <span>{resetPreview.toDelete.goldProduction + resetPreview.toDelete.miningActivityRecords}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Expenses &amp; receipts</span>
+                      <span>{resetPreview.toDelete.expenseRecords + resetPreview.toDelete.expenseReceipts}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Capital contributions</span>
+                      <span>{resetPreview.toDelete.capitalContributions}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Reports, comments &amp; approvals</span>
+                      <span>
+                        {resetPreview.toDelete.weeklyReports +
+                          resetPreview.toDelete.reportVersions +
+                          resetPreview.toDelete.adminComments +
+                          resetPreview.toDelete.reportApprovals +
+                          resetPreview.toDelete.reportRequests +
+                          resetPreview.toDelete.operationalLockEvents}
+                      </span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Notifications &amp; op. logs</span>
+                      <span>{resetPreview.toDelete.notifications + resetPreview.toDelete.operationalAuditLogs}</span>
+                    </li>
+                  </ul>
+                </div>
+
+                <div className="rounded-lg border border-[#ABEFC6] bg-[#ECFDF3] p-3.5 space-y-2">
+                  <p className="text-xs font-semibold text-[#067647]">
+                    Will Be Preserved
+                  </p>
+                  <ul className="text-xs text-[#13221C] space-y-1">
+                    <li className="flex justify-between">
+                      <span>Admin &amp; Manager accounts</span>
+                      <span className="font-mono font-semibold">{resetPreview.preserved.users}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Profiles, passwords &amp; roles</span>
+                      <span className="font-mono font-semibold">{resetPreview.preserved.userProfiles}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>Digital signatures</span>
+                      <span className="font-mono font-semibold">{resetPreview.preserved.managerSignatures}</span>
+                    </li>
+                    <li className="flex justify-between">
+                      <span>System expense categories</span>
+                      <span className="font-mono font-semibold">{resetPreview.preserved.expenseCategories}</span>
+                    </li>
+                    <li className="pt-1 text-[11px] text-[#067647]">
+                      Database tables, schema, settings, and reset audit log remain intact.
+                    </li>
+                  </ul>
+                </div>
+              </div>
+            ) : null}
+
+            <div className="space-y-1.5">
+              <label htmlFor="reset-phrase-input" className="block text-xs font-medium text-[#34453E]">
+                Type <span className="font-mono font-bold text-[#B42318]">RESET JBC MINER</span> exactly to confirm
+              </label>
+              <input
+                id="reset-phrase-input"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                value={resetPhrase}
+                onChange={(e) => setResetPhrase(e.target.value)}
+                placeholder="RESET JBC MINER"
+                className={`${INPUT_CLS} font-mono`}
+                disabled={resetting}
+              />
+            </div>
+
+            <label className="flex items-start gap-2.5 text-xs text-[#34453E] cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={resetAcknowledged}
+                onChange={(e) => setResetAcknowledged(e.target.checked)}
+                disabled={resetting}
+                className="mt-0.5 h-4 w-4 rounded border-[#CFD7D2] text-[#B42318] focus:ring-[#B42318]"
+              />
+              <span>
+                Final confirmation: I understand that all operational mining records will be permanently cleared, while accounts, passwords, roles, signatures, and system settings will be kept.
+              </span>
+            </label>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#ECEFED]">
+              <button type="button" onClick={closeResetModal} disabled={resetting} className={BTN_SECONDARY}>
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  resetting ||
+                  resetPreviewLoading ||
+                  resetPhrase !== 'RESET JBC MINER' ||
+                  !resetAcknowledged
+                }
+                className="inline-flex items-center justify-center gap-2 rounded-lg bg-[#B42318] px-4 py-2 text-sm font-semibold text-white hover:bg-[#912018] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+              >
+                <RotateCcw className="w-4 h-4" />
+                {resetting ? 'Resetting Data…' : 'Confirm & Reset System Data'}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

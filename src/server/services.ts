@@ -604,6 +604,7 @@ export async function buildWeeklyReportSnapshot(periodStart: string, periodEnd: 
     })
     .from(expenseRecords)
     .leftJoin(userProfiles, eq(expenseRecords.recordedBy, userProfiles.userId))
+    .where(ne(expenseRecords.entryType, 'budget_allocation'))
     .orderBy(desc(expenseRecords.createdAt));
 
   const taskTitleMap = new Map(enrichedAll.map((t) => [t.id, t.title]));

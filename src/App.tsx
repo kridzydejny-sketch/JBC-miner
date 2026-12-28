@@ -1,4 +1,8 @@
 import { useEffect, useState, useCallback, type ReactNode } from 'react';
+import { Capacitor } from '@capacitor/core';
+import { App as CapApp } from '@capacitor/app';
+import { SplashScreen } from '@capacitor/splash-screen';
+import { StatusBar, Style } from '@capacitor/status-bar';
 import { onAuthStateChanged } from 'firebase/auth';
 import {
   Bell,
@@ -112,7 +116,21 @@ export default function App() {
           if (mounted) setUser(null);
         }
       } else {
-        setUser(null);
+        // Attempt restoring an active HttpOnly credential session cookie across reloads (important on Android)
+        try {
+          const me = await apiFetch<{
+            user: ClientUser;
+            unreadNotifications: number;
+            operationalLock?: OperationalLockInfo;
+          }>('/api/auth/me');
+          if (mounted) {
+            setUser(me.user);
+            setUnreadCount(me.unreadNotifications);
+            if (me.operationalLock) setOperationalLock(me.operationalLock);
+          }
+        } catch {
+          if (mounted) setUser(null);
+        }
       }
       if (mounted) setBooting(false);
     });
@@ -129,6 +147,38 @@ export default function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // Native Android integration: status bar styling, splash hide, and hardware back button
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    void StatusBar.setBackgroundColor({ color: '#0E3B2E' }).catch(() => {});
+    void StatusBar.setStyle({ style: Style.Dark }).catch(() => {});
+    if (!booting) {
+      void SplashScreen.hide().catch(() => {});
+    }
+  }, [booting]);
+
+  useEffect(() => {
+    if (!Capacitor.isNativePlatform()) return;
+    const handle = CapApp.addListener('backButton', ({ canGoBack }) => {
+      if (drawerOpen) {
+        setDrawerOpen(false);
+        return;
+      }
+      if (activeView !== 'dashboard') {
+        setActiveView('dashboard');
+        return;
+      }
+      if (canGoBack) {
+        window.history.back();
+      } else {
+        void CapApp.minimizeApp();
+      }
+    });
+    return () => {
+      void handle.then((h) => h.remove());
+    };
+  }, [drawerOpen, activeView]);
+
   const handleAuthenticated = async (authenticatedUser: ClientUser) => {
     setUser(authenticatedUser);
     setHasAdmin(true);
@@ -141,6 +191,11 @@ export default function App() {
   };
 
   const handleSignOut = async () => {
+    try {
+      await apiFetch('/api/auth/logout', { method: 'POST', requireAuth: false });
+    } catch {
+      // Ignore network errors during sign-out
+    }
     setSessionToken(null);
     try {
       await signOutFirebase();
@@ -203,6 +258,9 @@ export default function App() {
     setActiveView(id);
     setDrawerOpen(false);
     window.scrollTo({ top: 0, behavior: 'smooth' });
+    void refreshMe().catch(() => {
+      // Ignore transient refresh failure during navigation
+    });
   };
 
   const renderContent = () => {

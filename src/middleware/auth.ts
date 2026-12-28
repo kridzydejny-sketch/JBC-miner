@@ -3,7 +3,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import { managerSignatures, reportRequests, userProfiles, users } from '../db/schema.ts';
 import { adminAuth } from '../lib/firebase-admin.ts';
-import { verifySessionToken } from '../server/security.ts';
+import { parseCookieHeader, SESSION_COOKIE_NAME, verifySessionToken } from '../server/security.ts';
 import type { TimeFormat, UserRole } from '../lib/shared.ts';
 
 export interface AuthenticatedUser {
@@ -108,20 +108,51 @@ export async function requireFirebaseTokenOnly(
   }
 }
 
+function isSameOriginOrCustomHeader(req: Request): boolean {
+  const customHeader = req.headers['x-requested-with'];
+  if (typeof customHeader === 'string' && customHeader.length > 0) return true;
+  const origin = req.headers.origin;
+  if (typeof origin !== 'string' || !origin) return false;
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    const forwardedHost = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim().toLowerCase();
+    const host = String(req.headers.host || '').trim().toLowerCase();
+    return Boolean(originHost && (originHost === forwardedHost || originHost === host));
+  } catch {
+    return false;
+  }
+}
+
 export async function requireAuth(
   req: AuthRequest,
   res: Response,
   next: NextFunction,
 ): Promise<void> {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
+  let token = '';
+  let usedCookie = false;
+
+  if (header && header.startsWith('Bearer ')) {
+    token = header.slice('Bearer '.length).trim();
+  } else {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    if (cookies[SESSION_COOKIE_NAME]) {
+      token = cookies[SESSION_COOKIE_NAME];
+      usedCookie = true;
+    }
+  }
+
+  if (!token) {
     res.status(401).json({ error: 'Authentication required.' });
     return;
   }
-  const token = header.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Authentication token missing.' });
-    return;
+
+  // CSRF check for cookie-authenticated state-changing requests
+  if (usedCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    if (!isSameOriginOrCustomHeader(req)) {
+      res.status(403).json({ error: 'Cross-site request blocked.' });
+      return;
+    }
   }
 
   try {

@@ -85,7 +85,8 @@ interface ReportDetailResponse {
 }
 
 function defaultWeekStart(): string {
-  const d = new Date();
+  const [y, m, day] = todayISOTZ().split('-').map(Number);
+  const d = new Date(Date.UTC(y, m - 1, day));
   d.setUTCDate(d.getUTCDate() - 6);
   return d.toISOString().slice(0, 10);
 }
@@ -155,6 +156,10 @@ export function WeeklyReportsView({
 
   const handlePreview = async () => {
     setError(null);
+    if (!periodStart || !periodEnd || periodStart > periodEnd) {
+      setError('Select a valid reporting period (start date must be on or before end date).');
+      return;
+    }
     setPreviewBusy(true);
     try {
       const res = await apiFetch<{
@@ -178,6 +183,10 @@ export function WeeklyReportsView({
     e.preventDefault();
     setError(null);
     setNotice(null);
+    if (!periodStart || !periodEnd || periodStart > periodEnd) {
+      setError('Select a valid reporting period (start date must be on or before end date).');
+      return;
+    }
     setBusy(true);
     try {
       const res = await apiFetch<{ report: { id: number; referenceNumber: string } }>('/api/reports', {
@@ -683,7 +692,10 @@ export function WeeklyReportsView({
             ? `Period: ${formatDateTZ(detail.report.periodStart)} – ${formatDateTZ(detail.report.periodEnd)} · ${detail.report.isLocked ? 'Locked (Approved)' : `Version ${detail.report.currentVersion}`}`
             : undefined
         }
-        onClose={() => setDetail(null)}
+        onClose={() => {
+          setDetail(null);
+          setActiveRequestId(null);
+        }}
         wide
       >
         {detail && activeVersion && (

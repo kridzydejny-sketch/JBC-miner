@@ -56,8 +56,11 @@ export function NotificationsView({
     }
     if (n.entityType === 'task') onNavigate('tasks_pending');
     else if (n.entityType === 'expense_record') onNavigate('ledger');
+    else if (n.entityType === 'capital_contribution') onNavigate('capital');
     else if (n.entityType === 'weekly_report') onNavigate('reports_history');
-    else if (n.entityType === 'gold_production') onNavigate('gold');
+    else if (n.entityType === 'report_request') onNavigate('reports_generate');
+    else if (n.entityType === 'gold_production' || n.entityType === 'mining_activity') onNavigate('gold');
+    else if (n.entityType === 'user') onNavigate('settings');
     else await load();
   };
 

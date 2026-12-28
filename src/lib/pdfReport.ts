@@ -1,5 +1,6 @@
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { saveAndShareBlob } from './api.ts';
 import {
   formatDateTimeTZ,
   formatDateTZ,
@@ -172,9 +173,9 @@ export function downloadWeeklyReportPdf(input: ReportPdfInput) {
     doc.setTextColor(...MUTED);
     doc.text(k.label, bx + 3, by + 5.2);
     doc.setFont('helvetica', 'bold');
-    doc.setFontSize(10);
+    doc.setFontSize(9.5);
     doc.setTextColor(...FOREST);
-    doc.text(k.value, bx + 3, by + 11.4);
+    doc.text(k.value, bx + 3, by + 11.4, { maxWidth: boxW - 6 });
   });
   y += 38;
 
@@ -655,7 +656,11 @@ export function downloadWeeklyReportPdf(input: ReportPdfInput) {
 
   if (input.signatureDataUrl) {
     try {
-      const fmt = input.signatureDataUrl.startsWith('data:image/jpeg') ? 'JPEG' : 'PNG';
+      const lowerSig = input.signatureDataUrl.toLowerCase();
+      const fmt =
+        lowerSig.startsWith('data:image/jpeg') || lowerSig.startsWith('data:image/jpg')
+          ? 'JPEG'
+          : 'PNG';
       doc.addImage(input.signatureDataUrl, fmt, margin + 6, y + 4, 58, 18, undefined, 'FAST');
     } catch {
       doc.setFont('helvetica', 'italic');
@@ -679,6 +684,7 @@ export function downloadWeeklyReportPdf(input: ReportPdfInput) {
 
   // Signer metadata on right
   const rightCol = margin + 84;
+  const maxRightValW = pageWidth - margin - (rightCol + 32);
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(8.2);
   doc.setTextColor(...MUTED);
@@ -689,23 +695,47 @@ export function downloadWeeklyReportPdf(input: ReportPdfInput) {
 
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(...INK);
-  doc.text(input.signerFullName || 'Not yet signed', rightCol + 32, y + 9);
+  doc.text(input.signerFullName || 'Not yet signed', rightCol + 32, y + 9, { maxWidth: maxRightValW });
   doc.text(
     input.signedAt ? `${formatDateTimeTZ(input.signedAt, input.timeFormat)} EAT` : '—',
     rightCol + 32,
     y + 15.5,
+    { maxWidth: maxRightValW },
   );
   doc.text(
     `${formatDateTZ(input.periodStart)} – ${formatDateTZ(input.periodEnd)}`,
     rightCol + 32,
     y + 22,
+    { maxWidth: maxRightValW },
   );
-  doc.text(statusLabel, rightCol + 32, y + 28.5);
+  doc.text(statusLabel, rightCol + 32, y + 28.5, { maxWidth: maxRightValW });
   y += 38;
+
+  // --- ADMIN & MANAGER REVIEW COMMENTS (Thread) ---
+  if (input.adminComments && input.adminComments.length > 0) {
+    sectionHeading('8. Review Comments & Feedback Thread');
+    autoTable(doc, {
+      startY: y,
+      margin: { left: margin, right: margin },
+      theme: 'striped',
+      headStyles: { fillColor: FOREST, textColor: 255, fontSize: 7.8 },
+      bodyStyles: { fontSize: 7.8, textColor: INK },
+      head: [['Timestamp (EAT)', 'Author', 'Type', 'Comment']],
+      body: input.adminComments.map((c) => [
+        formatDateTimeTZ(c.createdAt, input.timeFormat),
+        `${c.authorName || 'User'}${c.authorRole ? ` (${c.authorRole})` : ''}`,
+        c.commentType.replace(/_/g, ' ').toUpperCase(),
+        c.comment,
+      ]),
+    });
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    y = (doc as any).lastAutoTable.finalY + 7;
+  }
 
   // --- REPORT STATUS & APPROVAL HISTORY (Item 24) ---
   if (input.approvals && input.approvals.length > 0) {
-    sectionHeading('8. Approval & Revision History');
+    const historyNum = input.adminComments && input.adminComments.length > 0 ? '9' : '8';
+    sectionHeading(`${historyNum}. Approval & Revision History`);
     autoTable(doc, {
       startY: y,
       margin: { left: margin, right: margin },
@@ -740,5 +770,11 @@ export function downloadWeeklyReportPdf(input: ReportPdfInput) {
     doc.text(`Page ${i} of ${pageCount}`, pageWidth - margin, 291, { align: 'right' });
   }
 
-  doc.save(`${input.referenceNumber}-v${input.versionNumber}.pdf`);
+  const fileName = `${input.referenceNumber}-v${input.versionNumber}.pdf`;
+  try {
+    const blob = doc.output('blob');
+    void saveAndShareBlob(blob, fileName, `Save or share ${fileName}`);
+  } catch {
+    doc.save(fileName);
+  }
 }

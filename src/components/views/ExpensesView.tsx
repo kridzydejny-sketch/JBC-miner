@@ -160,8 +160,8 @@ export function ExpensesAndFinanceView({
           c.name !== SYSTEM_BUDGET_ALLOCATION_CATEGORY,
       );
       setCategories(manualCategories);
-      if (!categoryId && manualCategories.length > 0) {
-        setCategoryId(String(manualCategories[0].id));
+      if (manualCategories.length > 0) {
+        setCategoryId((prev) => prev || String(manualCategories[0].id));
       }
       setTasks(tasksRes.tasks);
       setExpenses(expRes.expenses);
@@ -172,7 +172,7 @@ export function ExpensesAndFinanceView({
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter, categoryId]);
+  }, [search, statusFilter]);
 
   useEffect(() => {
     void loadAll();
@@ -180,6 +180,7 @@ export function ExpensesAndFinanceView({
 
   const handleReceiptSelect = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
     if (!['image/png', 'image/jpeg', 'image/jpg', 'application/pdf'].includes(file.type)) {
       setError('Receipts must be PNG, JPG, or PDF files.');
@@ -192,6 +193,9 @@ export function ExpensesAndFinanceView({
     const reader = new FileReader();
     reader.onload = () => {
       setReceipt({ fileName: file.name, dataUrl: String(reader.result || '') });
+    };
+    reader.onerror = () => {
+      setError('Unable to read the selected receipt file.');
     };
     reader.readAsDataURL(file);
   };
@@ -215,20 +219,34 @@ export function ExpensesAndFinanceView({
 
   const handleRecordExpense = async (e: FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setError(null);
     setNotice(null);
+    const parsedCat = Number(categoryId);
+    const parsedAmt = Number(amount);
+    if (!Number.isInteger(parsedCat) || parsedCat <= 0) {
+      setError('Please select a valid expense category.');
+      return;
+    }
+    if (!Number.isFinite(parsedAmt) || parsedAmt <= 0) {
+      setError('Enter an expense amount greater than 0 TZS.');
+      return;
+    }
+    if (!payee.trim() || !description.trim()) {
+      setError('Enter both payee/vendor and expense description.');
+      return;
+    }
+    setSaving(true);
     try {
-      await apiFetch('/api/expenses', {
+      const res = await apiFetch<{ negativeCashWarning?: boolean; cashBalance?: number }>('/api/expenses', {
         method: 'POST',
         body: JSON.stringify({
-          categoryId: Number(categoryId),
-          amountTzs: Number(amount),
-          description,
-          payee,
+          categoryId: parsedCat,
+          amountTzs: parsedAmt,
+          description: description.trim(),
+          payee: payee.trim(),
           taskId: taskId ? Number(taskId) : null,
           eventDate: eventDate || undefined,
-          backdateReason: backdateReason || undefined,
+          backdateReason: backdateReason.trim() || undefined,
           receipt: receipt ?? undefined,
         }),
       });
@@ -239,7 +257,11 @@ export function ExpensesAndFinanceView({
       setEventDate('');
       setBackdateReason('');
       setReceipt(null);
-      setNotice('Expense recorded with automatic timestamp and audit trail.');
+      setNotice(
+        res.negativeCashWarning
+          ? `Expense recorded. Note: current cash balance is negative (${formatTZS(res.cashBalance ?? 0)}) and flagged for Admin review.`
+          : 'Expense recorded with automatic timestamp and audit trail.',
+      );
       await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to record expense.');
