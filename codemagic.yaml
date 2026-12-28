@@ -1,0 +1,83 @@
+workflows:
+  jbc-miner-android-release:
+    name: JBC Miner Android Release APK
+    max_build_duration: 60
+    instance_type: linux_x2
+    triggering:
+      events:
+        - push
+      branch_patterns:
+        - pattern: main
+          include: true
+          source: true
+    environment:
+      android_signing:
+        - jbc_miner_keystore
+      java: 21
+      node: 22
+      vars:
+        PACKAGE_NAME: "com.jbcminer.app"
+        VITE_API_BASE_URL: "https://ais-pre-doiuyjd76isgbxycpzbdxd-601863345609.europe-west2.run.app"
+    scripts:
+      - name: Install Bun and project dependencies
+        script: |
+          set -euo pipefail
+          if ! command -v bun >/dev/null 2>&1; then
+            curl -fsSL https://bun.sh/install | bash
+            export PATH="$HOME/.bun/bin:$PATH"
+            echo "PATH=$HOME/.bun/bin:$PATH" >> "$CM_ENV"
+          fi
+          bun --version
+          node --version
+          bun install --frozen-lockfile
+      - name: Build web assets and sync Capacitor Android
+        script: |
+          set -euo pipefail
+          export PATH="$HOME/.bun/bin:$PATH"
+          bun run cap:sync
+      - name: Verify Android signing credentials
+        script: |
+          set -euo pipefail
+          if [ -z "${CM_KEYSTORE_PATH:-}" ] || [ ! -f "$CM_KEYSTORE_PATH" ] \
+            || [ -z "${CM_KEYSTORE_PASSWORD:-}" ] \
+            || [ -z "${CM_KEY_ALIAS:-}" ] \
+            || [ -z "${CM_KEY_PASSWORD:-}" ]; then
+            echo "ERROR: Codemagic Android signing variables are missing."
+            echo "Upload your existing android/jbc-miner-release.jks keystore in Codemagic"
+            echo "(Code signing identities -> Android keystores) using reference name 'jbc_miner_keystore'."
+            exit 1
+          fi
+          if [ -f "android/keystore.properties" ]; then
+            echo "ERROR: android/keystore.properties must not be committed to the repository."
+            exit 1
+          fi
+      - name: Build signed release APK with Gradle
+        script: |
+          set -euo pipefail
+          export JBC_KEYSTORE_PATH="$CM_KEYSTORE_PATH"
+          export JBC_KEYSTORE_PASSWORD="$CM_KEYSTORE_PASSWORD"
+          export JBC_KEY_ALIAS="$CM_KEY_ALIAS"
+          export JBC_KEY_PASSWORD="$CM_KEY_PASSWORD"
+
+          cd android
+          if [ ! -f local.properties ] && [ -n "${ANDROID_SDK_ROOT:-}" ]; then
+            echo "sdk.dir=$ANDROID_SDK_ROOT" > local.properties
+          elif [ ! -f local.properties ] && [ -n "${ANDROID_HOME:-}" ]; then
+            echo "sdk.dir=$ANDROID_HOME" > local.properties
+          fi
+          chmod +x gradlew
+          ./gradlew --no-daemon \
+            -Dorg.gradle.jvmargs="-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8" \
+            assembleRelease
+      - name: Verify release APK artifact
+        script: |
+          set -euo pipefail
+          APK_PATH="android/app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK_PATH" ]; then
+            echo "ERROR: Signed release APK not found at $APK_PATH"
+            ls -la android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+          ls -lh "$APK_PATH"
+    artifacts:
+      - android/app/build/outputs/apk/release/app-release.apk
