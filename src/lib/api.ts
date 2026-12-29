@@ -5,7 +5,7 @@ import { auth } from './firebase.ts';
 import type { TimeFormat, UserRole } from './shared.ts';
 
 // Hosted HTTPS backend used by the native Android APK (no database credentials ever enter the APK).
-const DEFAULT_NATIVE_API_BASE = 'https://ais-pre-doiuyjd76isgbxycpzbdxd-601863345609.europe-west2.run.app';
+const DEFAULT_NATIVE_API_BASE = 'https://jbc-miner.ai.studio';
 
 export function resolveApiUrl(url: string): string {
   if (/^https?:\/\//i.test(url)) return url;

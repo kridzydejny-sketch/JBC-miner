@@ -17,7 +17,7 @@ workflows:
       node: 22
       vars:
         PACKAGE_NAME: "com.jbcminer.app"
-        VITE_API_BASE_URL: "https://ais-pre-doiuyjd76isgbxycpzbdxd-601863345609.europe-west2.run.app"
+        VITE_API_BASE_URL: "https://jbc-miner.ai.studio"
     scripts:
       - name: Install Bun and project dependencies
         script: |
